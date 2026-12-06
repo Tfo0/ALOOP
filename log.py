@@ -1,9 +1,9 @@
-"""日志: 同时输出到终端和 workspace/loop.log。"""
+"""日志: 同时输出到终端和 loop.log。"""
 
 import pathlib
 import time
 
-_LOG_PATH: pathlib.Path | None = None   # init_log() 里设为 workspace/loop.log
+_LOG_PATH: pathlib.Path | None = None   # init_log() 里设为 loop.log
 
 
 def init_log(path: pathlib.Path) -> None:
