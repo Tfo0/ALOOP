@@ -29,7 +29,7 @@ def progress_signature(workspace: pathlib.Path) -> tuple[int, int]:
     不含 queue/todo/doing: 待办文件被编辑是"工作在继续"的假象, 僵尸待办每轮
     更新自己的进展笔记会让指纹永远变化, 零进展检测将永不触发。"""
     files, size = 0, 0
-    for d in ("cache", "disk", "output", "queue/done"):
+    for d in ("cache", "disk", "output", "done"):
         for f in (workspace / d).rglob("*"):
             if f.is_file():
                 files += 1

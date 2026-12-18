@@ -5,7 +5,7 @@
   todo 非空且有并发空位 → 派出 worker(todo/ → doing/)
   todo 空               → 派 plan agent 看全局(input//cache//disk//output//doing//done/)写新待办
                           (唯一的补货条件; worker 在跑也照派, 落地时新待办已排好)
-  doing 有残留           → loop 收尸: 原名归档 queue/done/ + 卡末 "原因: xxx" 行, 永不机械重派
+  doing 有残留           → loop 收尸: 归档 done/(每 20 个一组) + 卡末 "原因: xxx" 行, 永不机械重派
 
 队列单向流动: todo → doing → done。目录布局见 workspace.py, 角色提示词见 prompts.py。
 目标以 input/goal.md 为准, 每轮派发时重读, 运行中修改即生效。
@@ -42,8 +42,8 @@ from log import init_log, log
 from prompts import PLAN_PROMPT, WATCHDOG_PROMPT, WORK_PROMPT
 from workspace import Workspace
 
-WATCHDOG_INTERVAL_SEC = 3600   # 整理员定时节拍: 每 1h 派一次
-WATCHDOG_COOLDOWN_SEC = 2700   # 两次整理最短间隔, 防事件风暴反复重组
+WATCHDOG_INTERVAL_SEC = 1800   # 整理员定时节拍: 每 30min 派一次
+WATCHDOG_COOLDOWN_SEC = 1200   # 两次整理最短间隔, 防事件风暴反复重组
 WATCHDOG_DUP_TRIGGER = 3       # dup 收尸累计到这个数加派一次整理员
 FAIL_BACKOFF_BASE = 30         # worker 连续失败的退避基数(秒), 逐次翻倍
 FAIL_BACKOFF_MAX = 1800        # 退避上限 30 分钟
@@ -70,12 +70,20 @@ def _strip_num(name: str) -> str:
 
 
 def _next_seq(ws: Workspace) -> str:
-    """卡片的递增序号: 进 doing/ 时由 loop 统一打上(比 planner 自觉维护可靠, worker 塞的卡也覆盖)。
-    计数器落盘 queue/.seq; 丢了顶多从 1 重排, 不影响正确性。"""
+    """卡片的递增序号: 进 doing/ 与入 done/ 时由 loop 各打一次。
+    计数器落盘 queue/.seq, 但以盘面实际最大序号为准 —— agent 误写 .seq 也不会重号。"""
     try:
-        n = int(ws.seq_file.read_text(encoding="utf-8").strip()) + 1
+        n = int(ws.seq_file.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
-        n = 1
+        n = 0
+    seen = 0
+    for p in list(ws.queue_todo.glob("*.md")) + list(ws.queue_doing.glob("*.md")):
+        if s := _seq_of(p.name):
+            seen = max(seen, int(s))
+    for p in ws.done_dir.rglob("*.md"):
+        if s := _seq_of(p.name):
+            seen = max(seen, int(s))
+    n = max(n, seen) + 1
     ws.seq_file.write_text(str(n), encoding="utf-8")
     return f"{n:04d}"
 
@@ -91,25 +99,55 @@ def _bare_name(name: str) -> str:
     return _strip_num(name)
 
 
-def _unique_target(ws: Workspace, name: str) -> pathlib.Path:
-    """queue/done/ 下的不冲突目标名: 已存在就追加 -2/-3 序号。
+DONE_GROUP = 20   # done/ 每 20 个归档一组: 进子目录 ls 正好 20 个
+
+
+def _group_dirs(ws: Workspace) -> list[pathlib.Path]:
+    """已有的组目录(0001, 0002, ...), 按序号排序。"""
+    return sorted((p for p in ws.done_dir.iterdir()
+                   if p.is_dir() and p.name.isdigit()), key=lambda p: int(p.name))
+
+
+def _current_group(ws: Workspace) -> pathlib.Path:
+    """当前可写入的组目录: 最后一组不满 20 就用它, 满了开新组。"""
+    dirs = _group_dirs(ws)
+    if dirs and len(list(dirs[-1].glob("*.md"))) < DONE_GROUP:
+        return dirs[-1]
+    nxt = int(dirs[-1].name) + 1 if dirs else 1
+    d = ws.done_dir / f"{nxt:04d}"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _group_done(ws: Workspace) -> None:
+    """done/ 根目录的散文件按归档顺序归组(每组 20 个; 幂等, 启动时跑一次)。"""
+    for p in sorted(ws.done_dir.glob("*.md"),
+                    key=lambda x: int(_seq_of(x.name) or 0)):
+        p.rename(_unique_target(_current_group(ws), p.name))
+
+
+def _unique_target(dir_: pathlib.Path, name: str) -> pathlib.Path:
+    """dir_ 下的不冲突目标名: 已存在就追加 -2/-3 序号。
     (Windows 下 rename 到已存在文件会抛 FileExistsError)"""
-    target = ws.queue_done / name
+    target = dir_ / name
     n = 2
     while target.exists():
-        target = ws.queue_done / f"{target.stem}-{n}{target.suffix}"
+        target = dir_ / f"{target.stem}-{n}{target.suffix}"
         n += 1
     return target
 
 
 def _reap_card(ws: Workspace, src: pathlib.Path, reason: str | None) -> None:
-    """loop 侧归档: 原名移入 queue/done/, reason 非空时卡末追加一行。
+    """loop 侧归档: 重打序号后移入 done/<组>/, reason 非空时卡末追加一行。
+    序号在归档时重打: done 的序号 = 归档顺序(时间日志); 认领号可能乱序完成, 不能当顺序。
     worker 死前写的笔记全保留; 是否重做归 plan 判断。"""
-    ws.queue_done.mkdir(parents=True, exist_ok=True)
+    ws.done_dir.mkdir(parents=True, exist_ok=True)
     if reason:
         with src.open("a", encoding="utf-8") as f:
             f.write(f"\n原因: {_REAP_REASON.get(reason, reason)}\n")
-    src.rename(_unique_target(ws, src.name))
+    seq = _next_seq(ws)
+    src = src.rename(src.with_name(f"{seq}-{_strip_num(src.name)}"))
+    src.rename(_unique_target(_current_group(ws), src.name))
 
 
 def _claim(ws: Workspace, todo_file: pathlib.Path) -> pathlib.Path:
@@ -143,6 +181,7 @@ async def main() -> None:
     args = parse_args()
     ws = Workspace(pathlib.Path.cwd())
     ws.ensure()
+    _group_done(ws)   # 旧盘面迁移: done/ 根目录散文件按归档顺序归组(幂等)
     init_log(ws.root / "loop.log")
     if args.goal and not ws.goal_file.exists():
         ws.goal_file.write_text(args.goal.strip() + "\n", encoding="utf-8")
@@ -232,7 +271,7 @@ async def main() -> None:
                 wd_reason = "定时例行整理"
             elif dup_since_watchdog >= WATCHDOG_DUP_TRIGGER and since_wd >= WATCHDOG_COOLDOWN_SEC:
                 wd_reason = (f"最近有 {dup_since_watchdog} 张待办卡因与在跑卡撞名被收尸(原因: dup), "
-                             "重点归置 queue/done/(按方向开子目录), 帮 planner 查重")
+                             "重点查重 cache/ 与 done/, 帮 planner 少走回头路")
             if wd_reason and watching is None:
                 log(f"--- watchdog: {wd_reason} ---")
                 state["extra"] = "整理员在收拾 cache/"
